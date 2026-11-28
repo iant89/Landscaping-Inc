@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { DEFAULT_KEYMAP, DistanceCuller, Engine, FollowCamera, Input, Mover, Particles, Popups, Squash, TouchStick, clamp, lerpAngle, poseBody } from '../engine/src';
+import { DEFAULT_KEYMAP, DistanceCuller, batchStatic, Engine, FollowCamera, Input, Mover, Particles, Popups, Squash, TouchStick, clamp, lerpAngle, poseBody } from '../engine/src';
 import {
   BURN, CAN_FRACTION, CAN_POUR_TIME, CELL, CROSS_MID, DAY_END, DAY_START, FUEL_PRICE, GH, GW, HELPER_COST, HELPER_NAMES,
   HELPER_WAGE, K_BED, K_LAWN, LOAD_TIME, MAX_STRIKES, MAX_X, MAX_Z, MIN_X, MIN_Z, PUMP, PUMP_R, RAMP_ANGLE, RAMP_MOUTH_R, RIG_RANGE, RIG_SPEED,
@@ -59,7 +59,7 @@ interface LotState {
 }
 
 interface Crew { npc: Npc; name: string; lot: number }
-interface Gnome { obj: THREE.Group; hx: number; hz: number; x: number; z: number; vx: number; vz: number; spin: number; tip: number; knocked: boolean; lot: number }
+interface Gnome { obj: THREE.Object3D; hx: number; hz: number; x: number; z: number; vx: number; vz: number; spin: number; tip: number; knocked: boolean; lot: number }
 
 interface SaveFile {
   v: 4; money: number; rep: number; day: number; fuel: number; up: Record<UpKey, number>;
@@ -219,6 +219,8 @@ export class Game {
   private culler!: DistanceCuller;
   private canHinted = false;
   gnomes: Gnome[] = [];
+  /** One instanced mesh per gnome part; every gnome is an instance, so they all draw in a few calls. */
+  private gnomeParts: { mesh: THREE.InstancedMesh; local: THREE.Matrix4 }[] = [];
   crew: Crew[] = [];
   rival: { npc: Npc; target: number; active: boolean };
 
@@ -2613,34 +2615,44 @@ export class Game {
   private buildGnomes() {
     const lam = (c: string) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.7, metalness: 0.02 });
     const ceramic = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.28, metalness: 0.05 });
-    for (const lot of this.world.lots) for (const s of lot.gnomeSpots) {
-      const g = new THREE.Group();
-      // body: blue tunic, boots, a white beard and a pointed red hat, on a little base
-      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 0.06, 12), lam('#b9b2a4'));
-      base.position.y = 0.03;
-      const body = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.19, 0.36, 12), lam('#2f6fb5'));
-      body.position.y = 0.24;
-      for (const x of [-0.08, 0.08]) {
-        const boot = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.08, 0.14), lam('#3b2b20'));
-        boot.position.set(x, 0.09, 0.04);
-        g.add(boot);
-      }
-      const head = new THREE.Mesh(new THREE.SphereGeometry(0.12, 14, 10), lam('#f0c19a'));
-      head.position.y = 0.5;
-      const nose = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), lam('#e8a882'));
-      nose.position.set(0, 0.49, 0.115);
-      const beard = new THREE.Mesh(new THREE.ConeGeometry(0.115, 0.26, 10), ceramic);
-      beard.position.set(0, 0.4, 0.06);
-      beard.rotation.x = Math.PI;
-      const hat = new THREE.Mesh(new THREE.ConeGeometry(0.135, 0.38, 12), new THREE.MeshStandardMaterial({ color: '#d23a2c', roughness: 0.35, metalness: 0.05 }));
-      hat.position.y = 0.76;
-      hat.rotation.z = 0.08;
-      const hatTip = new THREE.Mesh(new THREE.SphereGeometry(0.03, 6, 5), ceramic);
-      hatTip.position.set(0.03, 0.95, 0);
-      g.add(base, body, head, nose, beard, hat, hatTip);
-      g.traverse((o) => { if ((o as THREE.Mesh).isMesh) { o.castShadow = true; o.receiveShadow = true; } });
-      this.world.scene.add(g);
-      this.gnomes.push({ obj: g, hx: s.x, hz: s.z, x: s.x, z: s.z, vx: 0, vz: 0, spin: 0, tip: 0, knocked: false, lot: lot.id });
+    // One template gnome, batched into a few parts; every gnome in the world is an instance of it.
+    const g = new THREE.Group();
+    // body: blue tunic, boots, a white beard and a pointed red hat, on a little base
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 0.06, 12), lam('#b9b2a4'));
+    base.position.y = 0.03;
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.19, 0.36, 12), lam('#2f6fb5'));
+    body.position.y = 0.24;
+    for (const x of [-0.08, 0.08]) {
+      const boot = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.08, 0.14), lam('#3b2b20'));
+      boot.position.set(x, 0.09, 0.04);
+      g.add(boot);
+    }
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.12, 14, 10), lam('#f0c19a'));
+    head.position.y = 0.5;
+    const nose = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), lam('#e8a882'));
+    nose.position.set(0, 0.49, 0.115);
+    const beard = new THREE.Mesh(new THREE.ConeGeometry(0.115, 0.26, 10), ceramic);
+    beard.position.set(0, 0.4, 0.06);
+    beard.rotation.x = Math.PI;
+    const hat = new THREE.Mesh(new THREE.ConeGeometry(0.135, 0.38, 12), new THREE.MeshStandardMaterial({ color: '#d23a2c', roughness: 0.35, metalness: 0.05 }));
+    hat.position.y = 0.76;
+    hat.rotation.z = 0.08;
+    const hatTip = new THREE.Mesh(new THREE.SphereGeometry(0.03, 6, 5), ceramic);
+    hatTip.position.set(0.03, 0.95, 0);
+    g.add(base, body, head, nose, beard, hat, hatTip);
+    batchStatic(g);
+    g.updateMatrixWorld(true);
+
+    const spots = this.world.lots.flatMap((lot) => lot.gnomeSpots.map((s) => ({ lot, s })));
+    for (const part of g.children as THREE.Mesh[]) {
+      const mesh = new THREE.InstancedMesh(part.geometry, part.material, Math.max(1, spots.length));
+      mesh.count = spots.length;
+      mesh.castShadow = mesh.receiveShadow = true;
+      this.world.scene.add(mesh);
+      this.gnomeParts.push({ mesh, local: part.matrixWorld.clone() });
+    }
+    for (const { lot, s } of spots) {
+      this.gnomes.push({ obj: new THREE.Object3D(), hx: s.x, hz: s.z, x: s.x, z: s.z, vx: 0, vz: 0, spin: 0, tip: 0, knocked: false, lot: lot.id });
     }
     this.resetGnomes();
   }
@@ -2651,11 +2663,28 @@ export class Game {
       g.obj.position.set(g.x, 0, g.z);
       g.obj.rotation.set(0, Math.random() * 6, 0);
     }
+    this.syncGnomes(this.gnomes.map((_, i) => i));
+  }
+
+  /** Copy the given gnomes' transforms into their instances. */
+  private syncGnomes(which: number[]) {
+    if (!which.length) return;
+    const m = new THREE.Matrix4();
+    for (const { mesh, local } of this.gnomeParts) {
+      for (const i of which) {
+        const o = this.gnomes[i].obj;
+        o.updateMatrix();
+        mesh.setMatrixAt(i, m.multiplyMatrices(o.matrix, local));
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+    }
   }
 
   private updateGnomes(dt: number) {
     const m = this.active;
-    for (const g of this.gnomes) {
+    const moved: number[] = [];
+    this.gnomes.forEach((g, i) => {
       if (!g.knocked && this.phase === 'play' && Math.abs(g.x - m.x) < 2 && Math.abs(g.z - m.z) < 2) {
         const dx = g.x - m.x, dz = g.z - m.z, d = Math.hypot(dx, dz);
         if (d < m.o.radius + 0.25) {
@@ -2673,14 +2702,16 @@ export class Game {
           this.popups.spawn(this.isActive(st) ? 'GNOME! −$10' : 'GNOME!', g.x, 1.4, g.z, '#ff8a7a', 1.1, 1);
         }
       }
-      if (!g.knocked) continue;
+      if (!g.knocked || (g.tip >= Math.PI / 2 && Math.abs(g.vx) + Math.abs(g.vz) + Math.abs(g.spin) < 0.01)) return;
       g.x += g.vx * dt; g.z += g.vz * dt;
       g.vx *= 1 - 2.5 * dt; g.vz *= 1 - 2.5 * dt; g.spin *= 1 - 2 * dt;
       g.tip = Math.min(Math.PI / 2, g.tip + dt * 7);
       g.obj.position.set(g.x, 0.12 * Math.sin(g.tip), g.z);
       g.obj.rotation.y += g.spin * dt;
       g.obj.rotation.x = g.tip;
-    }
+      moved.push(i);
+    });
+    this.syncGnomes(moved);
   }
 
   // ---------------------------------------------------------------- visuals
