@@ -217,6 +217,8 @@ export class Game {
   private clouds: THREE.Sprite[] = [];
   /** Hides static scenery and lawn chunks once they're past the fog, where they can't be seen. */
   private culler!: DistanceCuller;
+  /** Frames since the sun's shadow map was last redrawn. */
+  private shadowAge = 0;
   private canHinted = false;
   gnomes: Gnome[] = [];
   /** One instanced mesh per gnome part; every gnome is an instance, so they all draw in a few calls. */
@@ -1113,6 +1115,8 @@ export class Game {
     this.updateLighting();
     this.updateSky(dt);
     this.culler.update(dt, this.engine.camera);
+    this.grass.updateLod(this.engine.camera.position);
+    this.updateShadows();
     this.leaves.update(dt, t, this.wx.wind, this.onLeafLand);
     this.clippings.update(dt);
     if (this.phase === 'play') this.refillCanAtPump(dt);
@@ -2852,6 +2856,17 @@ export class Game {
       for (const mat of tr.mats) setFade(mat, tr.fade);
       setWire(tr.wire, (1 - tr.fade) * 0.95);
     }
+  }
+
+  /**
+   * Redraw the sun's shadow map every other frame instead of every frame. Its view matrix is only
+   * updated when it's redrawn, so static shadows stay exactly in place on the skipped frames; only
+   * moving things (mowers, the crew, tumbling gnomes) see their shadow trail by a single frame.
+   */
+  private updateShadows() {
+    const sm = this.engine.renderer.shadowMap;
+    sm.autoUpdate = false;
+    if (++this.shadowAge >= 2) { this.shadowAge = 0; sm.needsUpdate = true; }
   }
 
   private updateLighting() {

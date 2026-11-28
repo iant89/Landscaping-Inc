@@ -23,6 +23,9 @@ export type CutKind = 'lawn' | 'edge' | null;
 /** One lot's share of the lawn: its own instanced meshes so the renderer can skip lots out of view. */
 interface GrassChunk {
   tufts: THREE.InstancedMesh;
+  /** Grass cells in this chunk; its tufts are stored layer by layer, `cells` per layer. */
+  cells: number;
+  sphere: THREE.Sphere;
   turf: THREE.InstancedMesh;
   surface: THREE.InstancedMesh;
   /** First tuft index (into the shared per-tuft arrays) and first turf slot owned by this chunk. */
@@ -57,7 +60,9 @@ export class Grass {
   private surfaceMatrix = new THREE.Matrix4();
   private surfaceColor = new THREE.Color();
   private hiddenSurfaceMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
+  /** First tuft of each cell; tuft t sits `stride[cell] * t` after it. */
   private slot: Int32Array;
+  private stride: Int32Array;
   private h: Float32Array;
   private target: Float32Array;
   private bendData: Float32Array;
@@ -121,6 +126,7 @@ export class Grass {
 
     this.surfaceSlot = new Int32Array(world.kind.length).fill(-1);
     this.slot = new Int32Array(world.kind.length).fill(-1);
+    this.stride = new Int32Array(world.kind.length);
     this.cut = new Uint8Array(world.kind.length);
     const white = new THREE.Color('#ffffff'), m = new THREE.Matrix4(), q = new THREE.Quaternion();
     const p = new THREE.Vector3(), s = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
@@ -150,11 +156,18 @@ export class Grass {
       surface.count = lot.lawnCells.length;
       surface.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 
-      const place = (c: number, edge: boolean) => {
-        this.slot[c] = k;
+      // Tufts are laid out in layers: layer t holds tuft t of every cell, in a shuffled cell order.
+      // Drawing only the first part of the buffer then thins the whole lot evenly, which is how
+      // distant lots get cheaper (see `updateLod`).
+      const order = [...lot.lawnCells.map((c) => [c, 0]), ...lot.edgeCells.map((c) => [c, 1])];
+      for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+      const place = (c: number, edge: boolean, j: number) => {
+        this.slot[c] = start + j;
+        this.stride[c] = cells;
         const tint = grassTintForCell(c, world.kind, world.owner);
         const hsl = tint.getHSL({ h: 0, s: 0, l: 0 });
-        for (let t = 0; t < perCell; t++, k++) {
+        for (let t = 0; t < perCell; t++) {
+          const k = start + j + t * cells;
           this.chunkOfTuft[k] = ci;
           p.set(cellX(c) + (Math.random() - 0.5) * CELL * 0.8, 0, cellZ(c) + (Math.random() - 0.5) * CELL * 0.8);
           const yaw = Math.random() * Math.PI * 2;
@@ -180,9 +193,9 @@ export class Grass {
         surface.setMatrixAt(si - sStart, this.hiddenSurfaceMatrix);
         surface.setColorAt(si - sStart, white);
         si++;
-        place(c, false);
       }
-      for (const c of lot.edgeCells) place(c, true);
+      order.forEach(([c, edge], j) => place(c, edge === 1, j));
+      k += count;
       for (const c of [...lot.lawnCells, ...lot.edgeCells]) {
         minX = Math.min(minX, cellX(c)); maxX = Math.max(maxX, cellX(c));
         minZ = Math.min(minZ, cellZ(c)); maxZ = Math.max(maxZ, cellZ(c));
@@ -199,7 +212,7 @@ export class Grass {
         world.scene.add(mesh);
       }
       this.chunkOfLot[lot.id] = ci;
-      this.chunks.push({ tufts, turf, surface, start, sStart, hAttr, bendAttr });
+      this.chunks.push({ tufts, cells, sphere, turf, surface, start, sStart, hAttr, bendAttr });
     }
   }
 
@@ -210,7 +223,7 @@ export class Grass {
     const first = this.slot[cell];
     if (first < 0) return 0;
     let total = 0;
-    for (let i = 0; i < this.perCell; i++) total += this.h[first + i];
+    for (let i = 0; i < this.perCell; i++) total += this.h[first + i * this.stride[cell]];
     return total / this.perCell;
   }
 
@@ -240,7 +253,7 @@ export class Grass {
     if (k < 0 || this.cut[cell]) return null;
     this.cut[cell] = 1;
     const edge = this.world.edge[cell] === 1;
-    for (let t = 0; t < this.perCell; t++) { this.target[k + t] = edge ? 0 : STUBBLE; this.moving.add(k + t); }
+    for (let t = 0; t < this.perCell; t++) { const i = k + t * this.stride[cell]; this.target[i] = edge ? 0 : STUBBLE; this.moving.add(i); }
     if (edge) return 'edge';
     const turf = grassTintForCell(cell, this.world.kind, this.world.owner);
     turf.lerp(new THREE.Color(light ? '#82aa5e' : '#3d682f'), 0.2);
@@ -282,7 +295,7 @@ export class Grass {
         if (d > radius) continue;
         const amount = 0.35 + 0.65 * (1 - d / radius);
         for (let t = 0; t < this.perCell; t++) {
-          const k = k0 + t, yaw = this.instanceYaw[k], co = Math.cos(yaw), si = Math.sin(yaw), i = k * 3;
+          const k = k0 + t * this.stride[c], yaw = this.instanceYaw[k], co = Math.cos(yaw), si = Math.sin(yaw), i = k * 3;
           this.bendData[i] = co * dx - si * dz;
           this.bendData[i + 1] = si * dx + co * dz;
           this.bendTarget[k] = Math.max(this.bendTarget[k], amount);
@@ -314,7 +327,7 @@ export class Grass {
 
   private setCell(c: number, h: number) {
     const k = this.slot[c];
-    for (let t = 0; t < this.perCell; t++) { this.h[k + t] = this.target[k + t] = h; this.moving.delete(k + t); }
+    for (let t = 0; t < this.perCell; t++) { const i = k + t * this.stride[c]; this.h[i] = this.target[i] = h; this.moving.delete(i); }
   }
 
   count(cells: number[]) { let n = 0; for (const c of cells) n += this.cut[c]; return n; }
@@ -350,6 +363,20 @@ export class Grass {
   private flushBend() {
     for (const ch of this.bendDirty) ch.bendAttr.needsUpdate = true;
     this.bendDirty.clear();
+  }
+
+  /**
+   * Thin out distant lawns. Within `near` of the camera a lot draws every tuft; from there the share
+   * falls smoothly to `minShare` at `far`. Tufts are stored so that any prefix is an even, random
+   * sample of the lot, so thinning is just drawing fewer instances, with no pop of whole patches.
+   */
+  updateLod(camera: THREE.Vector3, near = 24, far = 72, minShare = 0.25) {
+    for (const ch of this.chunks) {
+      const d = Math.max(0, camera.distanceTo(ch.sphere.center) - ch.sphere.radius * 0.5);
+      const t = Math.min(1, Math.max(0, (d - near) / (far - near)));
+      const share = 1 - (1 - minShare) * t * t * (3 - 2 * t);
+      ch.tufts.count = Math.max(ch.cells, Math.round(ch.cells * this.perCell * share));
+    }
   }
 
   /** Push painted stripes to the GPU, one street band at a time (throttled by the caller). */

@@ -52,7 +52,8 @@ export class Engine {
     this.renderer.toneMappingExposure = 1.08;
     if (opts.shadows) {
       this.renderer.shadowMap.enabled = true;
-      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      // PCFSoftShadowMap was removed in three r18x and falls back to this (with a console warning)
+      this.renderer.shadowMap.type = THREE.PCFShadowMap;
     }
     const el = this.renderer.domElement;
     el.style.cssText = 'display:block;width:100%;height:100%;touch-action:none';
