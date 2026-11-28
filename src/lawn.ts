@@ -530,6 +530,8 @@ export interface Leaf {
   air: number;
   /** A leaf still fluttering down from a tree. */
   fall: number;
+  /** Which autumn colour it is (an index into the leaf palette). */
+  tint: number;
 }
 
 const GRAVITY = 9.5;
@@ -548,6 +550,9 @@ export class Leaves {
   private s = new THREE.Vector3(1, 1, 1);
   private p = new THREE.Vector3();
   static readonly MAX = 2400;
+  private static readonly PALETTE = ['#d9622b', '#c0392b', '#e8a23a', '#a0522d', '#d4ac0d', '#b8461f'].map((c) => new THREE.Color(c));
+  /** Palette index currently written to each instance slot, so colours are only re-sent on change. */
+  private slotTint = new Int8Array(Leaves.MAX).fill(-1);
   /** Called when a leaf is airborne at (x, z) — used for little gusts of dust. */
   onLift: ((x: number, z: number) => void) | null = null;
 
@@ -555,8 +560,8 @@ export class Leaves {
     const geo = leafGeometry();
     const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.85, metalness: 0 });
     this.mesh = new THREE.InstancedMesh(geo, mat, Leaves.MAX);
-    const palette = ['#d9622b', '#c0392b', '#e8a23a', '#a0522d', '#d4ac0d', '#b8461f'];
-    for (let k = 0; k < Leaves.MAX; k++) this.mesh.setColorAt(k, new THREE.Color(palette[k % palette.length]));
+    this.mesh.setColorAt(0, Leaves.PALETTE[0]); // allocates the per-instance colour buffer
+    this.mesh.count = 0;
     this.mesh.frustumCulled = false;
     this.mesh.castShadow = false;
     world.scene.add(this.mesh);
@@ -581,7 +586,7 @@ export class Leaves {
       x: cellX(c) + (Math.random() - 0.5) * CELL, z: cellZ(c) + (Math.random() - 0.5) * CELL, lot: lot.id, alive: true,
       y: falling ? 5 + Math.random() * 2.5 : 0, vy: 0, vx: (Math.random() - 0.5) * 0.6, vz: (Math.random() - 0.5) * 0.6,
       rot: Math.random() * 6, spin: (Math.random() - 0.5) * 3, tumble: Math.random() * 6, tumbleV: (Math.random() - 0.5) * 3,
-      air: 0, fall: f,
+      air: 0, fall: f, tint: Math.floor(Math.random() * Leaves.PALETTE.length),
     });
   }
 
@@ -612,9 +617,11 @@ export class Leaves {
 
   update(dt: number, t: number, wind: number, onLand?: (l: Leaf) => void) {
     const drag = Math.exp(-1.5 * dt);
-    for (let k = 0; k < Leaves.MAX; k++) {
-      const l = this.list[k];
-      if (!l || !l.alive) { this.mesh.setMatrixAt(k, this.m.makeScale(0, 0, 0)); continue; }
+    // Live leaves are packed into the first `n` instance slots and only those are drawn and uploaded;
+    // dead ones used to be drawn as zero-size instances, all 2400 of them, every frame.
+    let n = 0, recolored = false;
+    for (const l of this.list) {
+      if (!l.alive) continue;
       const airborne = l.y > 0.001 || l.vy > 0;
       if (airborne) {
         if (l.air > 0) l.air = Math.max(0, l.air - dt);
@@ -648,9 +655,21 @@ export class Leaves {
       this.e.set(l.y > 0.01 ? l.tumble : 0, l.rot, wobble);
       this.q.setFromEuler(this.e);
       this.p.set(l.x, 0.012 + l.y, l.z);
-      this.mesh.setMatrixAt(k, this.m.compose(this.p, this.q, this.s));
+      this.mesh.setMatrixAt(n, this.m.compose(this.p, this.q, this.s));
+      if (this.slotTint[n] !== l.tint) {
+        this.slotTint[n] = l.tint;
+        this.mesh.setColorAt(n, Leaves.PALETTE[l.tint]);
+        recolored = true;
+      }
+      n++;
     }
-    this.mesh.instanceMatrix.needsUpdate = true;
+    this.mesh.count = n;
+    if (n === 0) return;
+    const im = this.mesh.instanceMatrix;
+    im.clearUpdateRanges();
+    im.addUpdateRange(0, n * 16);
+    im.needsUpdate = true;
+    if (recolored && this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
   }
 }
 
