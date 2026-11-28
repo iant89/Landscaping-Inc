@@ -20,29 +20,53 @@ function cutTurfTexture() {
 
 export type CutKind = 'lawn' | 'edge' | null;
 
+/** One lot's share of the lawn: its own instanced meshes so the renderer can skip lots out of view. */
+interface GrassChunk {
+  tufts: THREE.InstancedMesh;
+  /** Grass cells in this chunk; its tufts are stored layer by layer, `cells` per layer. */
+  cells: number;
+  sphere: THREE.Sphere;
+  turf: THREE.InstancedMesh;
+  surface: THREE.InstancedMesh;
+  /** First tuft index (into the shared per-tuft arrays) and first turf slot owned by this chunk. */
+  start: number;
+  sStart: number;
+  hAttr: THREE.InstancedBufferAttribute;
+  bendAttr: THREE.InstancedBufferAttribute;
+}
+
 /**
  * Lawn cells hold instanced grass tufts; so do "edge" cells (paving along the lawn's border, where
  * grass creeps over). Cutting a lawn cell hides its blades to reveal a smooth, subtly striped turf
  * layer; cutting an edge cell clears the creep entirely. Tuft heights live in a per-instance
  * attribute, scaled and swayed by a shader patch.
+ *
+ * Each lot gets its own set of instanced meshes with a bounding sphere around that lot, so the
+ * renderer's frustum culling (and the distance culler) can drop lots that can't be seen. Per-tuft
+ * state stays in shared arrays; each chunk's GPU attributes are views onto its slice of them.
  */
 export class Grass {
-  mesh: THREE.InstancedMesh;
-  /** Continuous turf texture under every lawn blade; cut cells lift this layer slightly. */
-  private cutTurf: THREE.InstancedMesh;
-  /** Fine short-grass surface shown over cells after mowing. */
-  private cutSurface: THREE.InstancedMesh;
+  /** Every mesh the lawn draws (three per lot), for culling and debugging. */
+  readonly meshes: THREE.InstancedMesh[] = [];
+  private chunks: GrassChunk[] = [];
+  /** Chunk index for each tuft and each turf slot. */
+  private chunkOfTuft: Uint16Array;
+  private chunkOfSlot: Uint16Array;
+  /** Chunk index for each lot id (-1 if the lot has no lawn). */
+  private chunkOfLot: Int32Array;
+  private hDirty = new Set<GrassChunk>();
+  private bendDirty = new Set<GrassChunk>();
   private surfaceSlot: Int32Array;
   private surfaceMatrix = new THREE.Matrix4();
   private surfaceColor = new THREE.Color();
   private hiddenSurfaceMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
+  /** First tuft of each cell; tuft t sits `stride[cell] * t` after it. */
   private slot: Int32Array;
+  private stride: Int32Array;
   private h: Float32Array;
   private target: Float32Array;
-  private hAttr: THREE.InstancedBufferAttribute;
   private bendData: Float32Array;
   private bendTarget: Float32Array;
-  private bendAttr: THREE.InstancedBufferAttribute;
   private instanceYaw: Float32Array;
   private moving = new Set<number>();
   private bending = new Set<number>();
@@ -51,9 +75,8 @@ export class Grass {
   readonly wind = { value: 1 };
 
   constructor(private world: World, private perCell = 2) {
-    const lawn = world.lots.flatMap((l) => l.lawnCells);
-    const edges = world.lots.flatMap((l) => l.edgeCells);
-    const n = (lawn.length + edges.length) * perCell;
+    const lawnCount = world.lots.reduce((a, l) => a + l.lawnCells.length, 0);
+    const n = world.lots.reduce((a, l) => a + l.lawnCells.length + l.edgeCells.length, 0) * perCell;
     const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.85, metalness: 0 });
     mat.onBeforeCompile = (sh) => {
       sh.uniforms.uTime = this.time;
@@ -72,21 +95,16 @@ export class Grass {
         .replace('#include <common>', '#include <common>\nvarying float vGrassHeight;')
         .replace('#include <color_fragment>', 'if (vGrassHeight < 0.02) discard;\n#include <color_fragment>');
     };
-    const geo = tuftGeometry();
+    const tuftBase = tuftGeometry();
     this.h = new Float32Array(n).fill(1);
     this.target = new Float32Array(n).fill(1);
-    this.hAttr = new THREE.InstancedBufferAttribute(this.h, 1);
-    this.hAttr.setUsage(THREE.DynamicDrawUsage);
-    geo.setAttribute('aH', this.hAttr);
     this.bendData = new Float32Array(n * 3);
     this.bendTarget = new Float32Array(n);
     this.instanceYaw = new Float32Array(n);
-    this.bendAttr = new THREE.InstancedBufferAttribute(this.bendData, 3);
-    this.bendAttr.setUsage(THREE.DynamicDrawUsage);
-    geo.setAttribute('aBend', this.bendAttr);
-    this.mesh = new THREE.InstancedMesh(geo, mat, n);
-    this.mesh.receiveShadow = true;
-    this.mesh.frustumCulled = false;
+    this.chunkOfTuft = new Uint16Array(n);
+    this.chunkOfSlot = new Uint16Array(lawnCount);
+    this.chunkOfLot = new Int32Array(world.lots.reduce((a, l) => Math.max(a, l.id + 1), 0)).fill(-1);
+
     const turfGeo = new THREE.PlaneGeometry(CELL, CELL);
     turfGeo.rotateX(-Math.PI / 2);
     const turfMaterial = new THREE.MeshStandardMaterial({ map: cutTurfTexture(), color: '#ffffff', roughness: 1, metalness: 0 });
@@ -98,10 +116,6 @@ export class Grass {
           vMapUv = (modelMatrix * instanceMatrix * vec4(position, 1.0)).xz * 0.55;
         #endif`);
     };
-    this.cutTurf = new THREE.InstancedMesh(turfGeo, turfMaterial, lawn.length);
-    this.cutTurf.receiveShadow = true;
-    this.cutTurf.frustumCulled = false;
-    this.cutTurf.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     const shortMaterial = new THREE.MeshStandardMaterial({ map: grassTexture(), color: '#ffffff', roughness: 1, metalness: 0 });
     shortMaterial.onBeforeCompile = (shader) => {
       shader.vertexShader = shader.vertexShader.replace('#include <uv_vertex>', `#include <uv_vertex>
@@ -109,52 +123,97 @@ export class Grass {
           vMapUv = (modelMatrix * instanceMatrix * vec4(position, 1.0)).xz * 0.75;
         #endif`);
     };
-    this.cutSurface = new THREE.InstancedMesh(turfGeo, shortMaterial, lawn.length);
-    this.cutSurface.receiveShadow = true;
-    this.cutSurface.frustumCulled = false;
-    this.cutSurface.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
     this.surfaceSlot = new Int32Array(world.kind.length).fill(-1);
-    const initialTurf = new THREE.Color('#ffffff'), baseTurfMatrix = new THREE.Matrix4();
-    const hiddenSurface = this.hiddenSurfaceMatrix;
-    lawn.forEach((cell, i) => {
-      this.surfaceSlot[cell] = i;
-      this.cutTurf.setMatrixAt(i, baseTurfMatrix.makeTranslation(cellX(cell), 0.008, cellZ(cell)));
-      this.cutTurf.setColorAt(i, initialTurf);
-      this.cutSurface.setMatrixAt(i, hiddenSurface);
-      this.cutSurface.setColorAt(i, initialTurf);
-    });
-    this.cutTurf.instanceMatrix.needsUpdate = true;
-    if (this.cutTurf.instanceColor) this.cutTurf.instanceColor.needsUpdate = true;
-    this.cutSurface.instanceMatrix.needsUpdate = true;
-    if (this.cutSurface.instanceColor) this.cutSurface.instanceColor.needsUpdate = true;
     this.slot = new Int32Array(world.kind.length).fill(-1);
+    this.stride = new Int32Array(world.kind.length);
     this.cut = new Uint8Array(world.kind.length);
-    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), s = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+    const white = new THREE.Color('#ffffff'), m = new THREE.Matrix4(), q = new THREE.Quaternion();
+    const p = new THREE.Vector3(), s = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
     const col = new THREE.Color();
-    let k = 0;
-    const place = (c: number, edge: boolean) => {
-      this.slot[c] = k;
-      const tint = grassTintForCell(c, world.kind, world.owner);
-      const hsl = tint.getHSL({ h: 0, s: 0, l: 0 });
-      for (let t = 0; t < perCell; t++, k++) {
-        p.set(cellX(c) + (Math.random() - 0.5) * CELL * 0.8, 0, cellZ(c) + (Math.random() - 0.5) * CELL * 0.8);
-        const yaw = Math.random() * Math.PI * 2;
-        q.setFromAxisAngle(up, yaw);
-        this.instanceYaw[k] = yaw;
-        const sc = (edge ? 0.6 : 0.85) + Math.random() * 0.4;
-        s.set(sc, sc * (0.85 + Math.random() * 0.35), sc);
-        this.mesh.setMatrixAt(k, m.compose(p, q, s));
-        col.setHSL(
-          hsl.h + (Math.random() - 0.5) * 0.012,
-          Math.max(0.38, Math.min(0.72, hsl.s + (Math.random() - 0.5) * 0.1)),
-          Math.max(0.22, Math.min(0.48, hsl.l + (Math.random() - 0.5) * 0.08)),
-        );
-        this.mesh.setColorAt(k, col);
+    let k = 0, si = 0;
+    for (const lot of world.lots) {
+      const cells = lot.lawnCells.length + lot.edgeCells.length;
+      if (!cells) continue;
+      const ci = this.chunks.length, start = k, sStart = si, count = cells * perCell;
+      // the tuft shape is shared; only the per-instance attributes differ between chunks
+      const geo = new THREE.BufferGeometry();
+      for (const name of Object.keys(tuftBase.attributes)) geo.setAttribute(name, tuftBase.attributes[name]);
+      const hAttr = new THREE.InstancedBufferAttribute(this.h.subarray(start, start + count), 1);
+      hAttr.setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute('aH', hAttr);
+      const bendAttr = new THREE.InstancedBufferAttribute(this.bendData.subarray(start * 3, (start + count) * 3), 3);
+      bendAttr.setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute('aBend', bendAttr);
+      const tufts = new THREE.InstancedMesh(geo, mat, count);
+      tufts.receiveShadow = true;
+      const turf = new THREE.InstancedMesh(turfGeo, turfMaterial, Math.max(1, lot.lawnCells.length));
+      turf.receiveShadow = true;
+      turf.count = lot.lawnCells.length;
+      turf.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      const surface = new THREE.InstancedMesh(turfGeo, shortMaterial, Math.max(1, lot.lawnCells.length));
+      surface.receiveShadow = true;
+      surface.count = lot.lawnCells.length;
+      surface.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
+      // Tufts are laid out in layers: layer t holds tuft t of every cell, in a shuffled cell order.
+      // Drawing only the first part of the buffer then thins the whole lot evenly, which is how
+      // distant lots get cheaper (see `updateLod`).
+      const order = [...lot.lawnCells.map((c) => [c, 0]), ...lot.edgeCells.map((c) => [c, 1])];
+      for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+      const place = (c: number, edge: boolean, j: number) => {
+        this.slot[c] = start + j;
+        this.stride[c] = cells;
+        const tint = grassTintForCell(c, world.kind, world.owner);
+        const hsl = tint.getHSL({ h: 0, s: 0, l: 0 });
+        for (let t = 0; t < perCell; t++) {
+          const k = start + j + t * cells;
+          this.chunkOfTuft[k] = ci;
+          p.set(cellX(c) + (Math.random() - 0.5) * CELL * 0.8, 0, cellZ(c) + (Math.random() - 0.5) * CELL * 0.8);
+          const yaw = Math.random() * Math.PI * 2;
+          q.setFromAxisAngle(up, yaw);
+          this.instanceYaw[k] = yaw;
+          const sc = (edge ? 0.6 : 0.85) + Math.random() * 0.4;
+          s.set(sc, sc * (0.85 + Math.random() * 0.35), sc);
+          tufts.setMatrixAt(k - start, m.compose(p, q, s));
+          col.setHSL(
+            hsl.h + (Math.random() - 0.5) * 0.012,
+            Math.max(0.38, Math.min(0.72, hsl.s + (Math.random() - 0.5) * 0.1)),
+            Math.max(0.22, Math.min(0.48, hsl.l + (Math.random() - 0.5) * 0.08)),
+          );
+          tufts.setColorAt(k - start, col);
+        }
+      };
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (const c of lot.lawnCells) {
+        this.surfaceSlot[c] = si;
+        this.chunkOfSlot[si] = ci;
+        turf.setMatrixAt(si - sStart, m.makeTranslation(cellX(c), 0.008, cellZ(c)));
+        turf.setColorAt(si - sStart, white);
+        surface.setMatrixAt(si - sStart, this.hiddenSurfaceMatrix);
+        surface.setColorAt(si - sStart, white);
+        si++;
       }
-    };
-    for (const c of lawn) place(c, false);
-    for (const c of edges) place(c, true);
-    world.scene.add(this.mesh, this.cutTurf, this.cutSurface);
+      order.forEach(([c, edge], j) => place(c, edge === 1, j));
+      k += count;
+      for (const c of [...lot.lawnCells, ...lot.edgeCells]) {
+        minX = Math.min(minX, cellX(c)); maxX = Math.max(maxX, cellX(c));
+        minZ = Math.min(minZ, cellZ(c)); maxZ = Math.max(maxZ, cellZ(c));
+      }
+      // Fixed bounds around the whole lot (plus room for blade height, sway and bending), so cutting
+      // or hiding instances never needs the sphere recomputed.
+      const sphere = new THREE.Sphere(
+        new THREE.Vector3((minX + maxX) / 2, 0.4, (minZ + maxZ) / 2),
+        Math.hypot(maxX - minX + CELL, maxZ - minZ + CELL) / 2 + 1.2,
+      );
+      for (const mesh of [tufts, turf, surface]) {
+        mesh.boundingSphere = sphere.clone();
+        this.meshes.push(mesh);
+        world.scene.add(mesh);
+      }
+      this.chunkOfLot[lot.id] = ci;
+      this.chunks.push({ tufts, cells, sphere, turf, surface, start, sStart, hAttr, bendAttr });
+    }
   }
 
   isCut(cell: number) { return this.cut[cell] === 1; }
@@ -164,30 +223,28 @@ export class Grass {
     const first = this.slot[cell];
     if (first < 0) return 0;
     let total = 0;
-    for (let i = 0; i < this.perCell; i++) total += this.h[first + i];
+    for (let i = 0; i < this.perCell; i++) total += this.h[first + i * this.stride[cell]];
     return total / this.perCell;
   }
 
-  private showCutTurf(cell: number, light: boolean) {
+  private setSurface(cell: number, matrix: THREE.Matrix4, color: string) {
     const i = this.surfaceSlot[cell];
     if (i < 0) return;
-    this.cutSurface.setMatrixAt(i, this.surfaceMatrix.makeTranslation(cellX(cell), 0.02, cellZ(cell)));
-    this.cutSurface.setColorAt(i, this.surfaceColor.set(light ? '#ffffff' : '#d9e8c8'));
-    this.cutSurface.instanceMatrix.addUpdateRange(i * 16, 16);
-    this.cutSurface.instanceColor?.addUpdateRange(i * 3, 3);
-    this.cutSurface.instanceMatrix.needsUpdate = true;
-    if (this.cutSurface.instanceColor) this.cutSurface.instanceColor.needsUpdate = true;
+    const ch = this.chunks[this.chunkOfSlot[i]], j = i - ch.sStart, mesh = ch.surface;
+    mesh.setMatrixAt(j, matrix);
+    mesh.setColorAt(j, this.surfaceColor.set(color));
+    mesh.instanceMatrix.addUpdateRange(j * 16, 16);
+    mesh.instanceColor?.addUpdateRange(j * 3, 3);
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  }
+
+  private showCutTurf(cell: number, light: boolean) {
+    this.setSurface(cell, this.surfaceMatrix.makeTranslation(cellX(cell), 0.02, cellZ(cell)), light ? '#ffffff' : '#d9e8c8');
   }
 
   private hideCutTurf(cell: number) {
-    const i = this.surfaceSlot[cell];
-    if (i < 0) return;
-    this.cutSurface.setMatrixAt(i, this.hiddenSurfaceMatrix);
-    this.cutSurface.setColorAt(i, this.surfaceColor.set('#ffffff'));
-    this.cutSurface.instanceMatrix.addUpdateRange(i * 16, 16);
-    this.cutSurface.instanceColor?.addUpdateRange(i * 3, 3);
-    this.cutSurface.instanceMatrix.needsUpdate = true;
-    if (this.cutSurface.instanceColor) this.cutSurface.instanceColor.needsUpdate = true;
+    this.setSurface(cell, this.hiddenSurfaceMatrix, '#ffffff');
   }
 
   /** Cut one lawn or edge cell. `light` picks the stripe shade. Returns what was cut, or null. */
@@ -196,7 +253,7 @@ export class Grass {
     if (k < 0 || this.cut[cell]) return null;
     this.cut[cell] = 1;
     const edge = this.world.edge[cell] === 1;
-    for (let t = 0; t < this.perCell; t++) { this.target[k + t] = edge ? 0 : STUBBLE; this.moving.add(k + t); }
+    for (let t = 0; t < this.perCell; t++) { const i = k + t * this.stride[cell]; this.target[i] = edge ? 0 : STUBBLE; this.moving.add(i); }
     if (edge) return 'edge';
     const turf = grassTintForCell(cell, this.world.kind, this.world.owner);
     turf.lerp(new THREE.Color(light ? '#82aa5e' : '#3d682f'), 0.2);
@@ -238,16 +295,17 @@ export class Grass {
         if (d > radius) continue;
         const amount = 0.35 + 0.65 * (1 - d / radius);
         for (let t = 0; t < this.perCell; t++) {
-          const k = k0 + t, yaw = this.instanceYaw[k], co = Math.cos(yaw), si = Math.sin(yaw), i = k * 3;
+          const k = k0 + t * this.stride[c], yaw = this.instanceYaw[k], co = Math.cos(yaw), si = Math.sin(yaw), i = k * 3;
           this.bendData[i] = co * dx - si * dz;
           this.bendData[i + 1] = si * dx + co * dz;
           this.bendTarget[k] = Math.max(this.bendTarget[k], amount);
           this.bending.add(k);
+          this.bendDirty.add(this.chunks[this.chunkOfTuft[k]]);
         }
         changed = true;
       }
     }
-    if (changed) this.bendAttr.needsUpdate = true;
+    if (changed) this.flushBend();
   }
 
   /**
@@ -263,12 +321,13 @@ export class Grass {
       this.setCell(c, hLawn);
     }
     for (const c of lot.edgeCells) { this.cut[c] = 0; this.setCell(c, hEdge); }
-    this.hAttr.needsUpdate = true;
+    const ci = this.chunkOfLot[lot.id];
+    if (ci >= 0) this.chunks[ci].hAttr.needsUpdate = true;
   }
 
   private setCell(c: number, h: number) {
     const k = this.slot[c];
-    for (let t = 0; t < this.perCell; t++) { this.h[k + t] = this.target[k + t] = h; this.moving.delete(k + t); }
+    for (let t = 0; t < this.perCell; t++) { const i = k + t * this.stride[c]; this.h[i] = this.target[i] = h; this.moving.delete(i); }
   }
 
   count(cells: number[]) { let n = 0; for (const c of cells) n += this.cut[c]; return n; }
@@ -280,8 +339,10 @@ export class Grass {
       for (const i of this.moving) {
         this.h[i] += (this.target[i] - this.h[i]) * k;
         if (Math.abs(this.h[i] - this.target[i]) < 0.01) { this.h[i] = this.target[i]; this.moving.delete(i); }
+        this.hDirty.add(this.chunks[this.chunkOfTuft[i]]);
       }
-      this.hAttr.needsUpdate = true;
+      for (const ch of this.hDirty) ch.hAttr.needsUpdate = true;
+      this.hDirty.clear();
     }
     if (this.bending.size) {
       const follow = Math.min(1, dt * 12), release = Math.exp(-dt * 1.8);
@@ -293,8 +354,28 @@ export class Grass {
           this.bendTarget[i] = this.bendData[j] = 0;
           this.bending.delete(i);
         }
+        this.bendDirty.add(this.chunks[this.chunkOfTuft[i]]);
       }
-      this.bendAttr.needsUpdate = true;
+      this.flushBend();
+    }
+  }
+
+  private flushBend() {
+    for (const ch of this.bendDirty) ch.bendAttr.needsUpdate = true;
+    this.bendDirty.clear();
+  }
+
+  /**
+   * Thin out distant lawns. Within `near` of the camera a lot draws every tuft; from there the share
+   * falls smoothly to `minShare` at `far`. Tufts are stored so that any prefix is an even, random
+   * sample of the lot, so thinning is just drawing fewer instances, with no pop of whole patches.
+   */
+  updateLod(camera: THREE.Vector3, near = 24, far = 72, minShare = 0.25) {
+    for (const ch of this.chunks) {
+      const d = Math.max(0, camera.distanceTo(ch.sphere.center) - ch.sphere.radius * 0.5);
+      const t = Math.min(1, Math.max(0, (d - near) / (far - near)));
+      const share = 1 - (1 - minShare) * t * t * (3 - 2 * t);
+      ch.tufts.count = Math.max(ch.cells, Math.round(ch.cells * this.perCell * share));
     }
   }
 
@@ -449,6 +530,8 @@ export interface Leaf {
   air: number;
   /** A leaf still fluttering down from a tree. */
   fall: number;
+  /** Which autumn colour it is (an index into the leaf palette). */
+  tint: number;
 }
 
 const GRAVITY = 9.5;
@@ -467,6 +550,9 @@ export class Leaves {
   private s = new THREE.Vector3(1, 1, 1);
   private p = new THREE.Vector3();
   static readonly MAX = 2400;
+  private static readonly PALETTE = ['#d9622b', '#c0392b', '#e8a23a', '#a0522d', '#d4ac0d', '#b8461f'].map((c) => new THREE.Color(c));
+  /** Palette index currently written to each instance slot, so colours are only re-sent on change. */
+  private slotTint = new Int8Array(Leaves.MAX).fill(-1);
   /** Called when a leaf is airborne at (x, z) — used for little gusts of dust. */
   onLift: ((x: number, z: number) => void) | null = null;
 
@@ -474,8 +560,8 @@ export class Leaves {
     const geo = leafGeometry();
     const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.85, metalness: 0 });
     this.mesh = new THREE.InstancedMesh(geo, mat, Leaves.MAX);
-    const palette = ['#d9622b', '#c0392b', '#e8a23a', '#a0522d', '#d4ac0d', '#b8461f'];
-    for (let k = 0; k < Leaves.MAX; k++) this.mesh.setColorAt(k, new THREE.Color(palette[k % palette.length]));
+    this.mesh.setColorAt(0, Leaves.PALETTE[0]); // allocates the per-instance colour buffer
+    this.mesh.count = 0;
     this.mesh.frustumCulled = false;
     this.mesh.castShadow = false;
     world.scene.add(this.mesh);
@@ -500,7 +586,7 @@ export class Leaves {
       x: cellX(c) + (Math.random() - 0.5) * CELL, z: cellZ(c) + (Math.random() - 0.5) * CELL, lot: lot.id, alive: true,
       y: falling ? 5 + Math.random() * 2.5 : 0, vy: 0, vx: (Math.random() - 0.5) * 0.6, vz: (Math.random() - 0.5) * 0.6,
       rot: Math.random() * 6, spin: (Math.random() - 0.5) * 3, tumble: Math.random() * 6, tumbleV: (Math.random() - 0.5) * 3,
-      air: 0, fall: f,
+      air: 0, fall: f, tint: Math.floor(Math.random() * Leaves.PALETTE.length),
     });
   }
 
@@ -531,9 +617,11 @@ export class Leaves {
 
   update(dt: number, t: number, wind: number, onLand?: (l: Leaf) => void) {
     const drag = Math.exp(-1.5 * dt);
-    for (let k = 0; k < Leaves.MAX; k++) {
-      const l = this.list[k];
-      if (!l || !l.alive) { this.mesh.setMatrixAt(k, this.m.makeScale(0, 0, 0)); continue; }
+    // Live leaves are packed into the first `n` instance slots and only those are drawn and uploaded;
+    // dead ones used to be drawn as zero-size instances, all 2400 of them, every frame.
+    let n = 0, recolored = false;
+    for (const l of this.list) {
+      if (!l.alive) continue;
       const airborne = l.y > 0.001 || l.vy > 0;
       if (airborne) {
         if (l.air > 0) l.air = Math.max(0, l.air - dt);
@@ -567,9 +655,21 @@ export class Leaves {
       this.e.set(l.y > 0.01 ? l.tumble : 0, l.rot, wobble);
       this.q.setFromEuler(this.e);
       this.p.set(l.x, 0.012 + l.y, l.z);
-      this.mesh.setMatrixAt(k, this.m.compose(this.p, this.q, this.s));
+      this.mesh.setMatrixAt(n, this.m.compose(this.p, this.q, this.s));
+      if (this.slotTint[n] !== l.tint) {
+        this.slotTint[n] = l.tint;
+        this.mesh.setColorAt(n, Leaves.PALETTE[l.tint]);
+        recolored = true;
+      }
+      n++;
     }
-    this.mesh.instanceMatrix.needsUpdate = true;
+    this.mesh.count = n;
+    if (n === 0) return;
+    const im = this.mesh.instanceMatrix;
+    im.clearUpdateRanges();
+    im.addUpdateRange(0, n * 16);
+    im.needsUpdate = true;
+    if (recolored && this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
   }
 }
 

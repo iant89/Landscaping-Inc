@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { DEFAULT_KEYMAP, Engine, FollowCamera, Input, Mover, Particles, Popups, Squash, TouchStick, clamp, lerpAngle, poseBody } from '../engine/src';
+import { DEFAULT_KEYMAP, DistanceCuller, batchStatic, Engine, FollowCamera, Input, Mover, Particles, Popups, Squash, TouchStick, clamp, lerpAngle, poseBody } from '../engine/src';
 import {
   BURN, CAN_FRACTION, CAN_POUR_TIME, CELL, CROSS_MID, DAY_END, DAY_START, FUEL_PRICE, GH, GW, HELPER_COST, HELPER_NAMES,
   HELPER_WAGE, K_BED, K_LAWN, LOAD_TIME, MAX_STRIKES, MAX_X, MAX_Z, MIN_X, MIN_Z, PUMP, PUMP_R, RAMP_ANGLE, RAMP_MOUTH_R, RIG_RANGE, RIG_SPEED,
@@ -59,7 +59,7 @@ interface LotState {
 }
 
 interface Crew { npc: Npc; name: string; lot: number }
-interface Gnome { obj: THREE.Group; hx: number; hz: number; x: number; z: number; vx: number; vz: number; spin: number; tip: number; knocked: boolean; lot: number }
+interface Gnome { obj: THREE.Object3D; hx: number; hz: number; x: number; z: number; vx: number; vz: number; spin: number; tip: number; knocked: boolean; lot: number }
 
 interface SaveFile {
   v: 4; money: number; rep: number; day: number; fuel: number; up: Record<UpKey, number>;
@@ -215,8 +215,14 @@ export class Game {
   private puffT = 0;
   private cloudT = 0;
   private clouds: THREE.Sprite[] = [];
+  /** Hides static scenery and lawn chunks once they're past the fog, where they can't be seen. */
+  private culler!: DistanceCuller;
+  /** Frames since the sun's shadow map was last redrawn. */
+  private shadowAge = 0;
   private canHinted = false;
   gnomes: Gnome[] = [];
+  /** One instanced mesh per gnome part; every gnome is an instance, so they all draw in a few calls. */
+  private gnomeParts: { mesh: THREE.InstancedMesh; local: THREE.Matrix4 }[] = [];
   crew: Crew[] = [];
   rival: { npc: Npc; target: number; active: boolean };
 
@@ -285,6 +291,10 @@ export class Game {
     this.flowers = new Flowers(this.world);
     this.leaves = new Leaves(this.world);
     this.clippings = new Clippings(this.world);
+    // Everything in the scene so far is static world scenery plus the per-lot lawn meshes. Anything
+    // whose nearest point is past the fog's far end is drawn as pure fog colour, so skip it.
+    this.culler = new DistanceCuller((this.world.scene.fog as THREE.Fog).far);
+    this.culler.addTree(this.world.scene, (o) => o === this.world.sky);
     this.clips = this.engine.addParticles(1200, false);
     this.sparks = this.engine.addParticles(700, true);
     this.smoke = this.engine.addParticles(400, false);
@@ -1104,6 +1114,9 @@ export class Game {
     this.updateFades(dt);
     this.updateLighting();
     this.updateSky(dt);
+    this.culler.update(dt, this.engine.camera);
+    this.grass.updateLod(this.engine.camera.position);
+    this.updateShadows();
     this.leaves.update(dt, t, this.wx.wind, this.onLeafLand);
     this.clippings.update(dt);
     if (this.phase === 'play') this.refillCanAtPump(dt);
@@ -2606,34 +2619,44 @@ export class Game {
   private buildGnomes() {
     const lam = (c: string) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.7, metalness: 0.02 });
     const ceramic = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.28, metalness: 0.05 });
-    for (const lot of this.world.lots) for (const s of lot.gnomeSpots) {
-      const g = new THREE.Group();
-      // body: blue tunic, boots, a white beard and a pointed red hat, on a little base
-      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 0.06, 12), lam('#b9b2a4'));
-      base.position.y = 0.03;
-      const body = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.19, 0.36, 12), lam('#2f6fb5'));
-      body.position.y = 0.24;
-      for (const x of [-0.08, 0.08]) {
-        const boot = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.08, 0.14), lam('#3b2b20'));
-        boot.position.set(x, 0.09, 0.04);
-        g.add(boot);
-      }
-      const head = new THREE.Mesh(new THREE.SphereGeometry(0.12, 14, 10), lam('#f0c19a'));
-      head.position.y = 0.5;
-      const nose = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), lam('#e8a882'));
-      nose.position.set(0, 0.49, 0.115);
-      const beard = new THREE.Mesh(new THREE.ConeGeometry(0.115, 0.26, 10), ceramic);
-      beard.position.set(0, 0.4, 0.06);
-      beard.rotation.x = Math.PI;
-      const hat = new THREE.Mesh(new THREE.ConeGeometry(0.135, 0.38, 12), new THREE.MeshStandardMaterial({ color: '#d23a2c', roughness: 0.35, metalness: 0.05 }));
-      hat.position.y = 0.76;
-      hat.rotation.z = 0.08;
-      const hatTip = new THREE.Mesh(new THREE.SphereGeometry(0.03, 6, 5), ceramic);
-      hatTip.position.set(0.03, 0.95, 0);
-      g.add(base, body, head, nose, beard, hat, hatTip);
-      g.traverse((o) => { if ((o as THREE.Mesh).isMesh) { o.castShadow = true; o.receiveShadow = true; } });
-      this.world.scene.add(g);
-      this.gnomes.push({ obj: g, hx: s.x, hz: s.z, x: s.x, z: s.z, vx: 0, vz: 0, spin: 0, tip: 0, knocked: false, lot: lot.id });
+    // One template gnome, batched into a few parts; every gnome in the world is an instance of it.
+    const g = new THREE.Group();
+    // body: blue tunic, boots, a white beard and a pointed red hat, on a little base
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 0.06, 12), lam('#b9b2a4'));
+    base.position.y = 0.03;
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.19, 0.36, 12), lam('#2f6fb5'));
+    body.position.y = 0.24;
+    for (const x of [-0.08, 0.08]) {
+      const boot = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.08, 0.14), lam('#3b2b20'));
+      boot.position.set(x, 0.09, 0.04);
+      g.add(boot);
+    }
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.12, 14, 10), lam('#f0c19a'));
+    head.position.y = 0.5;
+    const nose = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), lam('#e8a882'));
+    nose.position.set(0, 0.49, 0.115);
+    const beard = new THREE.Mesh(new THREE.ConeGeometry(0.115, 0.26, 10), ceramic);
+    beard.position.set(0, 0.4, 0.06);
+    beard.rotation.x = Math.PI;
+    const hat = new THREE.Mesh(new THREE.ConeGeometry(0.135, 0.38, 12), new THREE.MeshStandardMaterial({ color: '#d23a2c', roughness: 0.35, metalness: 0.05 }));
+    hat.position.y = 0.76;
+    hat.rotation.z = 0.08;
+    const hatTip = new THREE.Mesh(new THREE.SphereGeometry(0.03, 6, 5), ceramic);
+    hatTip.position.set(0.03, 0.95, 0);
+    g.add(base, body, head, nose, beard, hat, hatTip);
+    batchStatic(g);
+    g.updateMatrixWorld(true);
+
+    const spots = this.world.lots.flatMap((lot) => lot.gnomeSpots.map((s) => ({ lot, s })));
+    for (const part of g.children as THREE.Mesh[]) {
+      const mesh = new THREE.InstancedMesh(part.geometry, part.material, Math.max(1, spots.length));
+      mesh.count = spots.length;
+      mesh.castShadow = mesh.receiveShadow = true;
+      this.world.scene.add(mesh);
+      this.gnomeParts.push({ mesh, local: part.matrixWorld.clone() });
+    }
+    for (const { lot, s } of spots) {
+      this.gnomes.push({ obj: new THREE.Object3D(), hx: s.x, hz: s.z, x: s.x, z: s.z, vx: 0, vz: 0, spin: 0, tip: 0, knocked: false, lot: lot.id });
     }
     this.resetGnomes();
   }
@@ -2644,11 +2667,28 @@ export class Game {
       g.obj.position.set(g.x, 0, g.z);
       g.obj.rotation.set(0, Math.random() * 6, 0);
     }
+    this.syncGnomes(this.gnomes.map((_, i) => i));
+  }
+
+  /** Copy the given gnomes' transforms into their instances. */
+  private syncGnomes(which: number[]) {
+    if (!which.length) return;
+    const m = new THREE.Matrix4();
+    for (const { mesh, local } of this.gnomeParts) {
+      for (const i of which) {
+        const o = this.gnomes[i].obj;
+        o.updateMatrix();
+        mesh.setMatrixAt(i, m.multiplyMatrices(o.matrix, local));
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+    }
   }
 
   private updateGnomes(dt: number) {
     const m = this.active;
-    for (const g of this.gnomes) {
+    const moved: number[] = [];
+    this.gnomes.forEach((g, i) => {
       if (!g.knocked && this.phase === 'play' && Math.abs(g.x - m.x) < 2 && Math.abs(g.z - m.z) < 2) {
         const dx = g.x - m.x, dz = g.z - m.z, d = Math.hypot(dx, dz);
         if (d < m.o.radius + 0.25) {
@@ -2666,14 +2706,16 @@ export class Game {
           this.popups.spawn(this.isActive(st) ? 'GNOME! −$10' : 'GNOME!', g.x, 1.4, g.z, '#ff8a7a', 1.1, 1);
         }
       }
-      if (!g.knocked) continue;
+      if (!g.knocked || (g.tip >= Math.PI / 2 && Math.abs(g.vx) + Math.abs(g.vz) + Math.abs(g.spin) < 0.01)) return;
       g.x += g.vx * dt; g.z += g.vz * dt;
       g.vx *= 1 - 2.5 * dt; g.vz *= 1 - 2.5 * dt; g.spin *= 1 - 2 * dt;
       g.tip = Math.min(Math.PI / 2, g.tip + dt * 7);
       g.obj.position.set(g.x, 0.12 * Math.sin(g.tip), g.z);
       g.obj.rotation.y += g.spin * dt;
       g.obj.rotation.x = g.tip;
-    }
+      moved.push(i);
+    });
+    this.syncGnomes(moved);
   }
 
   // ---------------------------------------------------------------- visuals
@@ -2793,11 +2835,9 @@ export class Game {
       const target = hide ? 0.14 : 1;
       if (Math.abs(lot.fade - target) < 0.002) continue;
       lot.fade += (target - lot.fade) * k;
-      for (const mat of lot.houseMats) {
-        mat.opacity = lot.fade;
-        mat.depthWrite = lot.fade > 0.97;
-      }
-      if (lot.houseWire) lot.houseWire.opacity = (1 - lot.fade) * 0.95;
+      if (Math.abs(lot.fade - target) < 0.002) lot.fade = target;
+      for (const mat of lot.houseMats) setFade(mat, lot.fade);
+      if (lot.houseWire) setWire(lot.houseWire, (1 - lot.fade) * 0.95);
     }
     // Fade only trees that actually intersect the camera-to-player sightline. This avoids the old
     // proximity-only effect, which could make nearby trees disappear even when they were offscreen.
@@ -2812,12 +2852,21 @@ export class Game {
       const target = playing && intersects ? 0.14 : 1;
       if (Math.abs(tr.fade - target) < 0.002) continue;
       tr.fade += (target - tr.fade) * k;
-      for (const mat of tr.mats) {
-        mat.opacity = tr.fade;
-        mat.depthWrite = tr.fade > 0.97;
-      }
-      tr.wire.opacity = (1 - tr.fade) * 0.95;
+      if (Math.abs(tr.fade - target) < 0.002) tr.fade = target;
+      for (const mat of tr.mats) setFade(mat, tr.fade);
+      setWire(tr.wire, (1 - tr.fade) * 0.95);
     }
+  }
+
+  /**
+   * Redraw the sun's shadow map every other frame instead of every frame. Its view matrix is only
+   * updated when it's redrawn, so static shadows stay exactly in place on the skipped frames; only
+   * moving things (mowers, the crew, tumbling gnomes) see their shadow trail by a single frame.
+   */
+  private updateShadows() {
+    const sm = this.engine.renderer.shadowMap;
+    sm.autoUpdate = false;
+    if (++this.shadowAge >= 2) { this.shadowAge = 0; sm.needsUpdate = true; }
   }
 
   private updateLighting() {
@@ -2923,4 +2972,21 @@ function separate(a: Mover, b: Mover) {
   const j = -rv * 0.6;
   a.vx -= nx * j; a.vz -= nz * j; b.vx += nx * j; b.vz += nz * j;
   return -rv;
+}
+
+/**
+ * Fade a house or tree material. Fully opaque, it renders in the opaque pass (front-to-back, with
+ * early depth rejection); only while it's see-through does it switch to blended rendering.
+ */
+function setFade(mat: THREE.Material, fade: number) {
+  mat.opacity = fade;
+  mat.depthWrite = fade > 0.97;
+  const transparent = fade < 1;
+  if (mat.transparent !== transparent) { mat.transparent = transparent; mat.needsUpdate = true; }
+}
+
+/** Outline strength for a faded model; at zero the lines aren't drawn at all. */
+function setWire(mat: THREE.LineBasicMaterial, opacity: number) {
+  mat.opacity = opacity;
+  mat.visible = opacity > 0.001;
 }
